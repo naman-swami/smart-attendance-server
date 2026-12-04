@@ -13,6 +13,7 @@ Environment variables (for Supabase):
 """
 
 import os
+import struct
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -75,6 +76,9 @@ class AttendanceEngine:
         self.latest_result: dict[str, Any] = {
             "name": "Waiting...",
             "matched": False,
+            "liveness": False,
+            "spoof": False,
+            "spoof_reason": "",
             "confidence": 0.0,
             "ts": "",
         }
@@ -214,22 +218,22 @@ class AttendanceEngine:
                 print("Supabase attendance insert error:", exc)
         return True
 
-    def recognize_jpeg(self, jpeg_bytes: bytes) -> dict[str, Any]:
-        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            return {"error": "invalid_image", "detected": False, "matched": False, "name": "Invalid"}
-
+    def _face_quality_metrics(self, img: np.ndarray, face: np.ndarray) -> dict[str, float]:
         h, w = img.shape[:2]
-        self.detector.setInputSize((w, h))
-        _, faces = self.detector.detect(img)
-        if faces is None or len(faces) == 0:
-            return {"detected": False, "matched": False, "name": "No Face", "confidence": 0.0, "logged": False}
+        x, y, bw, bh = [int(v) for v in face[:4]]
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(w, x + bw), min(h, y + bh)
+        roi = img[y0:y1, x0:x1]
+        if roi.size == 0:
+            return {"luma": 0.0, "glare": 1.0, "lap": 0.0}
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        glare = float(np.mean((hsv[:, :, 2] > 250) & (hsv[:, :, 1] < 18)))
+        lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        luma = float(np.mean(gray))
+        return {"luma": luma, "glare": glare, "lap": lap}
 
-        face = faces[0]
-        box = [int(v) for v in face[:4]]
-        feat = self.recognizer.feature(self.recognizer.alignCrop(img, face))
-
+    def _match_feature(self, feat: np.ndarray) -> tuple[str, Any, float]:
         best_name = "Unknown"
         best_id = None
         best_score = -1.0
@@ -240,23 +244,205 @@ class AttendanceEngine:
                 if score >= MATCH_THRESHOLD:
                     best_name = ref["name"]
                     best_id = ref["student_id"]
+        return best_name, best_id, best_score
 
+    def _pose_signature(self, face: np.ndarray) -> tuple[float, float, float]:
+        rx, ry, lx, ly, nx, ny, rmx, rmy, lmx, lmy = [float(v) for v in face[4:14]]
+        ed = max(1.0, float(np.hypot(lx - rx, ly - ry)))
+        return (
+            (nx - 0.5 * (rx + lx)) / ed,
+            (ny - 0.5 * (ry + ly)) / ed,
+            float(np.hypot(lmx - rmx, lmy - rmy)) / ed,
+        )
+
+    def recognize_jpeg(self, jpeg_bytes: bytes, log: bool = True) -> dict[str, Any]:
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return {"error": "invalid_image", "detected": False, "matched": False, "liveness": False, "name": "Invalid"}
+
+        h, w = img.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, faces = self.detector.detect(img)
+        if faces is None or len(faces) == 0:
+            return {"detected": False, "matched": False, "liveness": False, "name": "No Face", "confidence": 0.0, "logged": False}
+
+        face = faces[0]
+        box = [int(v) for v in face[:4]]
+        qm = self._face_quality_metrics(img, face)
+        ts_str = time.strftime("%H:%M:%S")
+        if qm["glare"] > 0.15:
+            self.latest_result = {
+                "name": "Spoof: Screen Glare",
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": "Screen reflection/glare detected",
+                "confidence": 0.0,
+                "ts": ts_str,
+            }
+            return {
+                "detected": True,
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": "Screen reflection/glare detected",
+                "name": "Spoof: Screen Glare",
+                "confidence": 0.0,
+                "logged": False,
+                "box": box,
+                "ts": ts_str,
+            }
+
+        feat = self.recognizer.feature(self.recognizer.alignCrop(img, face))
+        best_name, best_id, best_score = self._match_feature(feat)
+        matched = best_name != "Unknown"
+        logged = self._write_attendance(best_name, best_id, best_score) if (matched and log) else False
+        if log:
+            self.latest_result = {
+                "name": best_name,
+                "matched": matched,
+                "liveness": True,
+                "spoof": False,
+                "spoof_reason": "",
+                "confidence": round(best_score, 3),
+                "ts": ts_str,
+            }
+        return {
+            "detected": True,
+            "matched": matched,
+            "liveness": True,
+            "spoof": False,
+            "spoof_reason": "",
+            "name": best_name,
+            "confidence": round(best_score, 3),
+            "logged": logged,
+            "box": box,
+            "ts": ts_str,
+        }
+
+    def recognize_burst(self, frames_bytes: list[bytes], flash_used: bool = False) -> dict[str, Any]:
+        imgs: list[np.ndarray] = []
+        for fb in frames_bytes:
+            arr = np.frombuffer(fb, dtype=np.uint8)
+            im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if im is not None:
+                imgs.append(im)
+        if len(imgs) < 2:
+            if len(imgs) == 1:
+                return self.recognize_jpeg(frames_bytes[0], log=False)
+            return {"detected": False, "matched": False, "liveness": False, "spoof": False, "name": "No Face", "logged": False}
+
+        detections: list[dict[str, Any]] = []
+        for idx, im in enumerate(imgs):
+            h, w = im.shape[:2]
+            self.detector.setInputSize((w, h))
+            _, faces = self.detector.detect(im)
+            if faces is None or len(faces) == 0:
+                detections.append({"found": False})
+                continue
+            face = faces[0]
+            aligned = self.recognizer.alignCrop(im, face)
+            gray_crop = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)[16:96, 16:96].astype(np.float32)
+            feat = self.recognizer.feature(aligned)
+            qm = self._face_quality_metrics(im, face)
+            detections.append({
+                "found": True,
+                "idx": idx,
+                "face": face,
+                "box": [int(v) for v in face[:4]],
+                "gray": gray_crop,
+                "feat": feat,
+                "pose": self._pose_signature(face),
+                **qm,
+            })
+
+        valid = [d for d in detections if d.get("found")]
+        ts_str = time.strftime("%H:%M:%S")
+        if len(valid) < 2:
+            return {"detected": False, "matched": False, "liveness": False, "spoof": False, "name": "No Face", "logged": False, "ts": ts_str}
+
+        ambient = [d for d in valid if not (flash_used and len(imgs) >= 3 and d["idx"] == 1)]
+        if len(ambient) < 2:
+            ambient = valid
+
+        first, last = ambient[0], ambient[-1]
+        self_sim = float(self.recognizer.match(first["feat"], last["feat"], cv2.FaceRecognizerSF_FR_COSINE))
+        aligned_diff = float(np.mean(np.abs(first["gray"] - last["gray"])))
+        pose_arr = np.array([d["pose"] for d in ambient])
+        pose_delta = float(np.max(np.ptp(pose_arr, axis=0)))
+        min_lap = min(d["lap"] for d in ambient)
+        max_glare = max(d["glare"] for d in ambient)
+
+        spoof_reason = ""
+        if self_sim < 0.40:
+            spoof_reason = "Face switched during check"
+        elif max_glare > 0.15:
+            spoof_reason = "Screen reflection/glare detected"
+        elif min_lap < 45.0:
+            spoof_reason = "Blurry photo or screen detected"
+        elif aligned_diff < 2.2 and pose_delta < 0.012:
+            spoof_reason = "Static photo detected (no natural motion)"
+
+        if not spoof_reason and flash_used and len(detections) >= 3 and detections[1].get("found"):
+            f_on = detections[1]
+            avg_luma = 0.5 * (first["luma"] + last["luma"])
+            avg_glare = 0.5 * (first["glare"] + last["glare"])
+            flash_jump = f_on["luma"] - avg_luma
+            min_jump = min(f_on["luma"] - first["luma"], f_on["luma"] - last["luma"])
+            glare_jump = f_on["glare"] - avg_glare
+            if glare_jump > 0.16:
+                spoof_reason = "Flat glass screen glare under flash"
+            elif flash_jump < 7.0 or min_jump < 5.0:
+                spoof_reason = "No 3D flash light response (screen/replay)"
+
+        if spoof_reason:
+            self.latest_result = {
+                "name": "Spoof Blocked",
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": spoof_reason,
+                "confidence": 0.0,
+                "ts": ts_str,
+            }
+            return {
+                "detected": True,
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": spoof_reason,
+                "name": "Spoof Blocked",
+                "confidence": 0.0,
+                "logged": False,
+                "box": last["box"],
+                "metrics": {"aligned_diff": round(aligned_diff, 2), "pose_delta": round(pose_delta, 4)},
+                "ts": ts_str,
+            }
+
+        best_name, best_id, best_score = self._match_feature(last["feat"])
         matched = best_name != "Unknown"
         logged = self._write_attendance(best_name, best_id, best_score) if matched else False
-        ts_str = time.strftime("%H:%M:%S")
         self.latest_result = {
             "name": best_name,
             "matched": matched,
+            "liveness": True,
+            "spoof": False,
+            "spoof_reason": "",
             "confidence": round(best_score, 3),
             "ts": ts_str,
         }
         return {
             "detected": True,
             "matched": matched,
+            "liveness": True,
+            "spoof": False,
+            "spoof_reason": "",
             "name": best_name,
             "confidence": round(best_score, 3),
             "logged": logged,
-            "box": box,
+            "box": last["box"],
+            "metrics": {"aligned_diff": round(aligned_diff, 2), "pose_delta": round(pose_delta, 4)},
             "ts": ts_str,
         }
 
@@ -278,12 +464,48 @@ class AttendanceEngine:
 engine = AttendanceEngine()
 
 
+def _unpack_burst(raw: bytes) -> tuple[list[bytes], bool]:
+    if raw[:4] == b"BRST" and len(raw) >= 6:
+        flags = raw[4]
+        count = raw[5]
+        flash_used = bool(flags & 0x01)
+        pos = 6
+        frames: list[bytes] = []
+        for _ in range(min(count, 6)):
+            if pos + 4 > len(raw):
+                break
+            flen = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            if flen == 0 or pos + flen > len(raw):
+                break
+            frames.append(raw[pos : pos + flen])
+            pos += flen
+        return frames, flash_used
+    return [raw], False
+
+
 @app.post("/recognize")
-async def recognize(request: Request, file: UploadFile | None = File(default=None)):
+async def recognize(request: Request, file: UploadFile | None = File(default=None), probe: int = 0):
     raw = await file.read() if file is not None else await request.body()
     if not raw:
         return JSONResponse({"error": "empty_body"}, status_code=400)
-    return engine.recognize_jpeg(raw)
+    return engine.recognize_jpeg(raw, log=(probe == 0))
+
+
+@app.post("/recognize_burst")
+async def recognize_burst_endpoint(
+    request: Request,
+    files: list[UploadFile] | None = File(default=None),
+    flash: int = 0,
+):
+    if files:
+        frames = [await f.read() for f in files]
+        return engine.recognize_burst(frames, flash_used=(flash == 1))
+    raw = await request.body()
+    if not raw:
+        return JSONResponse({"error": "empty_body"}, status_code=400)
+    frames, flash_used = _unpack_burst(raw)
+    return engine.recognize_burst(frames, flash_used=flash_used or (flash == 1))
 
 
 @app.get("/latest")
@@ -332,7 +554,16 @@ button{{background:#3b82f6;color:#fff;border:none;padding:8px 14px;border-radius
 <script>
 async function refresh(){{
   const l = await (await fetch('/latest')).json();
-  document.getElementById('latest').textContent = l.name + (l.confidence ? ' (' + l.confidence + ')' : '');
+  const el = document.getElementById('latest');
+  if (l.spoof) {{
+    el.style.background = '#ef4444';
+    el.style.color = '#fff';
+    el.textContent = l.name + (l.spoof_reason ? ' (' + l.spoof_reason + ')' : '');
+  }} else {{
+    el.style.background = '#22c55e';
+    el.style.color = '#052e16';
+    el.textContent = l.name + (l.confidence ? ' (' + l.confidence + ') [LIVE]' : '');
+  }}
   const a = await (await fetch('/attendance')).json();
   document.getElementById('gcount').textContent = a.gallery_count;
   document.getElementById('rows').innerHTML = a.rows.map(r =>
