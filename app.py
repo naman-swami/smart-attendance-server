@@ -82,6 +82,7 @@ class AttendanceEngine:
             "confidence": 0.0,
             "ts": "",
         }
+        self.prev_ambient: dict[str, Any] | None = None
         self.source_mode = "uninitialized"
         self.reload_gallery()
 
@@ -318,6 +319,126 @@ class AttendanceEngine:
             "confidence": round(best_score, 3),
             "logged": logged,
             "box": box,
+            "img_w": w,
+            "img_h": h,
+            "ts": ts_str,
+        }
+
+    def recognize_fast(self, jpeg_bytes: bytes, flash_on: bool = False, probe: bool = False) -> dict[str, Any]:
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        ts_str = time.strftime("%H:%M:%S")
+        if img is None:
+            return {"error": "invalid_image", "detected": False, "matched": False, "liveness": False, "name": "Invalid", "ts": ts_str}
+
+        h, w = img.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, faces = self.detector.detect(img)
+        if faces is None or len(faces) == 0:
+            return {"detected": False, "matched": False, "liveness": False, "spoof": False, "name": "No Face", "confidence": 0.0, "logged": False, "img_w": w, "img_h": h, "ts": ts_str}
+
+        face = faces[0]
+        box = [int(v) for v in face[:4]]
+        qm = self._face_quality_metrics(img, face)
+        aligned = self.recognizer.alignCrop(img, face)
+        gray_crop = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)[16:96, 16:96].astype(np.float32)
+        pose = self._pose_signature(face)
+        now = time.time()
+
+        spoof_reason = ""
+        if qm["lap"] < 45.0:
+            spoof_reason = "Blurry photo or screen detected"
+        elif not flash_on:
+            if qm["glare"] > 0.15:
+                spoof_reason = "Screen reflection/glare detected"
+            elif self.prev_ambient is not None and (now - self.prev_ambient["ts"]) <= 4.0:
+                aligned_diff = float(np.mean(np.abs(self.prev_ambient["gray"] - gray_crop)))
+                p_arr = np.array([self.prev_ambient["pose"], pose])
+                pose_delta = float(np.max(np.ptp(p_arr, axis=0)))
+                if aligned_diff < 2.2 and pose_delta < 0.012:
+                    spoof_reason = "Static photo detected (no natural motion)"
+            self.prev_ambient = {
+                "gray": gray_crop,
+                "pose": pose,
+                "luma": qm["luma"],
+                "glare": qm["glare"],
+                "ts": now,
+            }
+        else:
+            if self.prev_ambient is not None and (now - self.prev_ambient["ts"]) <= 4.0:
+                flash_jump = qm["luma"] - self.prev_ambient["luma"]
+                glare_jump = qm["glare"] - self.prev_ambient["glare"]
+                if glare_jump > 0.16 or qm["glare"] > 0.25:
+                    spoof_reason = "Flat glass screen glare under flash"
+                elif flash_jump < 5.5:
+                    spoof_reason = "No 3D flash light response (screen/replay)"
+
+        if spoof_reason:
+            self.latest_result = {
+                "name": "Spoof Blocked",
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": spoof_reason,
+                "confidence": 0.0,
+                "ts": ts_str,
+            }
+            return {
+                "detected": True,
+                "matched": False,
+                "liveness": False,
+                "spoof": True,
+                "spoof_reason": spoof_reason,
+                "name": "Spoof Blocked",
+                "confidence": 0.0,
+                "logged": False,
+                "box": box,
+                "img_w": w,
+                "img_h": h,
+                "ts": ts_str,
+            }
+
+        if probe:
+            return {
+                "detected": True,
+                "matched": False,
+                "liveness": False,
+                "spoof": False,
+                "spoof_reason": "",
+                "name": "Face Detected",
+                "confidence": 0.0,
+                "logged": False,
+                "box": box,
+                "img_w": w,
+                "img_h": h,
+                "ts": ts_str,
+            }
+
+        feat = self.recognizer.feature(aligned)
+        best_name, best_id, best_score = self._match_feature(feat)
+        matched = best_name != "Unknown"
+        logged = self._write_attendance(best_name, best_id, best_score) if matched else False
+        self.latest_result = {
+            "name": best_name,
+            "matched": matched,
+            "liveness": True,
+            "spoof": False,
+            "spoof_reason": "",
+            "confidence": round(best_score, 3),
+            "ts": ts_str,
+        }
+        return {
+            "detected": True,
+            "matched": matched,
+            "liveness": True,
+            "spoof": False,
+            "spoof_reason": "",
+            "name": best_name,
+            "confidence": round(best_score, 3),
+            "logged": logged,
+            "box": box,
+            "img_w": w,
+            "img_h": h,
             "ts": ts_str,
         }
 
@@ -490,6 +611,14 @@ async def recognize(request: Request, file: UploadFile | None = File(default=Non
     if not raw:
         return JSONResponse({"error": "empty_body"}, status_code=400)
     return engine.recognize_jpeg(raw, log=(probe == 0))
+
+
+@app.post("/recognize_fast")
+async def recognize_fast_endpoint(request: Request, flash: int = 0, probe: int = 0):
+    raw = await request.body()
+    if not raw:
+        return JSONResponse({"error": "empty_body"}, status_code=400)
+    return engine.recognize_fast(raw, flash_on=(flash == 1), probe=(probe == 1))
 
 
 @app.post("/recognize_burst")
