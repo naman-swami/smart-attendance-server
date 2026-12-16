@@ -42,7 +42,8 @@ SFACE_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_recogniti
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "student-photos")
-MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "0.363"))
+MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "0.47"))
+MULTI_PHOTO_FLOOR = float(os.environ.get("MULTI_PHOTO_FLOOR", "0.40"))
 LOG_COOLDOWN = float(os.environ.get("LOG_COOLDOWN", "30"))
 
 LOCAL_PIC_DIR = os.path.join(BASE_DIR, "..", "pic")
@@ -323,17 +324,37 @@ class AttendanceEngine:
         return {"luma": luma, "glare": glare, "lap": lap}
 
     def _match_feature(self, feat: np.ndarray) -> tuple[str, Any, float]:
-        best_name = "Unknown"
-        best_id = None
-        best_score = -1.0
+        per_student: dict[str, dict[str, Any]] = {}
+        overall_best = -1.0
         for ref in self.gallery:
             score = float(self.recognizer.match(feat, ref["feature"], cv2.FaceRecognizerSF_FR_COSINE))
-            if score > best_score:
-                best_score = score
-                if score >= MATCH_THRESHOLD:
-                    best_name = ref["name"]
-                    best_id = ref["student_id"]
-        return best_name, best_id, best_score
+            if score > overall_best:
+                overall_best = score
+            st = per_student.setdefault(ref["name"], {"id": ref["student_id"], "scores": []})
+            st["scores"].append(score)
+
+        if not per_student:
+            return "Unknown", None, overall_best
+
+        ranked: list[tuple[float, str, Any, list[float]]] = []
+        for nm, info in per_student.items():
+            sc = sorted(info["scores"], reverse=True)
+            ranked.append((sc[0], nm, info["id"], sc))
+        ranked.sort(key=lambda t: t[0], reverse=True)
+
+        top_score, top_name, top_id, top_scores = ranked[0]
+        if top_score < MATCH_THRESHOLD:
+            return "Unknown", None, top_score
+
+        # Multi-photo consensus reduces accidental 1-frame family/sibling false positives
+        if len(top_scores) >= 2 and (0.5 * (top_scores[0] + top_scores[1])) < MULTI_PHOTO_FLOOR:
+            return "Unknown", None, top_score
+
+        # Margin check when multiple distinct students are enrolled
+        if len(ranked) >= 2 and (top_score - ranked[1][0]) < 0.045:
+            return "Unknown", None, top_score
+
+        return top_name, top_id, top_score
 
     def _pose_signature(self, face: np.ndarray) -> tuple[float, float, float]:
         rx, ry, lx, ly, nx, ny, rmx, rmy, lmx, lmy = [float(v) for v in face[4:14]]
@@ -382,6 +403,8 @@ class AttendanceEngine:
         self.stats_counters["total_scans"] += 1
         face = faces[0]
         box = [int(v) for v in face[:4]]
+        if box[2] < 32 or box[3] < 32:
+            return {"detected": True, "matched": False, "liveness": False, "spoof": False, "name": "Move Closer", "confidence": 0.0, "logged": False, "box": box, "img_w": w, "img_h": h, "ts": ts_str}
         qm = self._face_quality_metrics(img, face)
         ts_str = time.strftime("%H:%M:%S")
         if qm["glare"] > 0.15:
@@ -443,6 +466,8 @@ class AttendanceEngine:
 
         face = faces[0]
         box = [int(v) for v in face[:4]]
+        if box[2] < 32 or box[3] < 32:
+            return {"detected": True, "matched": False, "liveness": False, "spoof": False, "name": "Move Closer", "confidence": 0.0, "logged": False, "box": box, "img_w": w, "img_h": h, "ts": ts_str}
         qm = self._face_quality_metrics(img, face)
         aligned = self.recognizer.alignCrop(img, face)
         gray_crop = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)[16:96, 16:96].astype(np.float32)
@@ -1113,7 +1138,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="item-sub" style="font-weight:600">Match Confidence</div>
       <div class="conf-val" id="heroConf">--</div>
       <div class="item-sub" id="heroTime">Standby</div>
-      <div class="conf-bar thresh-wrap"><div class="conf-fill" id="heroFill"></div><div class="thresh-mark" title="Match threshold 36%"></div></div>
+      <div class="conf-bar thresh-wrap"><div class="conf-fill" id="heroFill"></div><div class="thresh-mark" style="left:47%" title="Match threshold 47%"></div></div>
     </div>
   </section>
 
@@ -1131,7 +1156,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="kpi">
       <div class="kpi-top"><span>Avg Confidence</span><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></div>
       <div class="kpi-num" id="kConf">0%</div>
-      <div class="kpi-foot">Threshold: 36% SFace</div>
+      <div class="kpi-foot">Threshold: 47% SFace</div>
     </div>
     <div class="kpi">
       <div class="kpi-top"><span>Spoofs Blocked</span><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
