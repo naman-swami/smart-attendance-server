@@ -363,6 +363,7 @@ class AttendanceEngine:
             "spoof_reason": spoof_reason,
             "confidence": round(confidence, 3),
             "ts": ts_str,
+            "iso": datetime.now(timezone.utc).isoformat(),
             "seq": self._event_seq,
         }
 
@@ -977,39 +978,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .search:focus { border-color: var(--ink); background: #fff; }
 
   /* Table */
-  .tbl-wrap { overflow-x: auto; }
+  .tbl-wrap { max-height: 460px; overflow: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   th {
+    position: sticky; top: 0; z-index: 2;
     text-align: left; font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.06em; color: var(--muted); padding: 11px 20px; background: var(--surface-2);
+    letter-spacing: 0.06em; color: var(--muted); padding: 11px 16px; background: var(--surface-2);
     border-bottom: 1px solid var(--border);
   }
-  td { padding: 12px 20px; border-bottom: 1px solid #f0ede7; vertical-align: middle; }
+  td { padding: 11px 16px; border-bottom: 1px solid #f0ede7; vertical-align: middle; }
   tr:last-child td { border-bottom: none; }
   tbody tr { transition: background 0.15s ease; }
   tbody tr:hover { background: var(--surface-2); }
-  .row-new { animation: rowFade 0.6s ease; }
-  @keyframes rowFade { from { background: var(--green-soft); } to { background: transparent; } }
+  .row-new { animation: rowFade 0.6s ease; background: #f3fbf6; }
+  @keyframes rowFade { from { background: var(--green-soft); } to { background: #f3fbf6; } }
 
   .pill {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 9px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
   }
-  .pill.green { background: var(--green-soft); color: var(--green); }
-  .pill.red { background: var(--red-soft); color: var(--red); }
-  .pill.amber { background: var(--amber-soft); color: var(--amber); }
-  .pill.gray { background: #efede8; color: var(--muted); }
+  .pill.green { background: var(--green-soft); color: var(--green); border: 1px solid #bbf7d0; }
+  .pill.red { background: var(--red-soft); color: var(--red); border: 1px solid #fecaca; }
+  .pill.amber { background: var(--amber-soft); color: var(--amber); border: 1px solid #fde68a; }
+  .pill.gray { background: #efede8; color: var(--muted); border: 1px solid #e2dfd7; }
 
-  .mini-bar { width: 72px; height: 6px; background: #edeae3; border-radius: 99px; display: inline-block; vertical-align: middle; margin-right: 7px; overflow: hidden; }
+  .mini-bar { width: 64px; height: 6px; background: #edeae3; border-radius: 99px; display: inline-block; vertical-align: middle; margin-right: 7px; overflow: hidden; }
   .mini-bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
 
   /* Side panels */
   .stack { display: flex; flex-direction: column; gap: 18px; }
-  .list { padding: 8px 14px 14px; }
+  .list { padding: 8px 14px 14px; max-height: 290px; overflow-y: auto; }
   .item {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 8px; border-bottom: 1px solid #f2efe9;
   }
+  .item.click { cursor: pointer; border-radius: 10px; transition: background 0.15s; }
+  .item.click:hover { background: var(--surface-2); }
+  .item.active { background: var(--accent-soft); }
   .item:last-child { border-bottom: none; }
   .avatar {
     width: 32px; height: 32px; border-radius: 50%; background: #efede8; color: var(--ink);
@@ -1019,22 +1024,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .item-name { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .item-sub { font-size: 12px; color: var(--muted); }
   .empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+  .thresh-wrap { position: relative; }
+  .thresh-mark { position: absolute; left: 36%; top: -2px; bottom: -2px; width: 2px; background: var(--ink); opacity: 0.35; }
 
   /* Modal */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(23,23,23,0.42); backdrop-filter: blur(4px);
+    position: fixed; inset: 0; background: rgba(23,23,23,0.45); backdrop-filter: blur(4px);
     display: none; place-items: center; padding: 16px; z-index: 50;
   }
   .modal-bg.open { display: grid; }
   .modal {
-    width: 100%; max-width: 420px; background: var(--surface); border-radius: 18px;
+    position: relative; width: 100%; max-width: 430px; background: var(--surface); border-radius: 18px;
     border: 1px solid var(--border); padding: 22px; box-shadow: 0 24px 60px rgba(0,0,0,0.18);
   }
-  .modal h3 { margin: 0 0 6px; font-size: 17px; }
+  .modal-x {
+    position: absolute; top: 14px; right: 14px; width: 32px; height: 32px; border-radius: 99px;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--ink);
+    font-size: 18px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+  }
+  .drop {
+    border: 1.5px dashed #cfc9bd; border-radius: 12px; background: var(--surface-2);
+    padding: 16px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .drop.drag { border-color: var(--accent); background: var(--accent-soft); }
+  .drop img { max-width: 120px; max-height: 120px; border-radius: 10px; margin-top: 10px; object-fit: cover; border: 1px solid var(--border); }
+  .modal h3 { margin: 0 32px 6px 0; font-size: 17px; }
   .modal p { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
   .field { margin-bottom: 14px; }
   .field label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
-  .field input[type="text"], .field input[type="file"] {
+  .field input[type="text"] {
     width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--surface-2); font-size: 14px; color: var(--ink);
   }
@@ -1042,10 +1060,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .msg { font-size: 13px; margin-top: 10px; font-weight: 600; }
 
   @media (max-width: 900px) {
+    .wrap { padding: 18px 12px 42px; }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid { grid-template-columns: 1fr; }
-    .hero { grid-template-columns: auto 1fr; }
+    .hero { grid-template-columns: auto 1fr; padding: 16px; }
     .conf-box { grid-column: 1 / -1; text-align: left; }
+    th, td { padding: 9px 10px; font-size: 12.5px; }
+    .mini-bar { display: none; }
+    .search { width: 100%; }
   }
 </style>
 </head>
@@ -1077,6 +1099,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </header>
 
+  <main>
   <section class="hero" id="heroCard">
     <div class="radar" id="heroIcon">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
@@ -1087,9 +1110,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="hero-sub" id="heroSub">Point camera at a student to verify liveness and mark attendance</div>
     </div>
     <div class="conf-box">
+      <div class="item-sub" style="font-weight:600">Match Confidence</div>
       <div class="conf-val" id="heroConf">--</div>
       <div class="item-sub" id="heroTime">Standby</div>
-      <div class="conf-bar"><div class="conf-fill" id="heroFill"></div></div>
+      <div class="conf-bar thresh-wrap"><div class="conf-fill" id="heroFill"></div><div class="thresh-mark" title="Match threshold 36%"></div></div>
     </div>
   </section>
 
@@ -1107,19 +1131,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="kpi">
       <div class="kpi-top"><span>Avg Confidence</span><svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></div>
       <div class="kpi-num" id="kConf">0%</div>
-      <div class="kpi-foot">SFace cosine score</div>
+      <div class="kpi-foot">Threshold: 36% SFace</div>
     </div>
     <div class="kpi">
       <div class="kpi-top"><span>Spoofs Blocked</span><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
       <div class="kpi-num" id="kSpoofs">0</div>
-      <div class="kpi-foot" id="kScans">0 total scans</div>
+      <div class="kpi-foot" id="kScans">0 live scans since boot</div>
     </div>
   </section>
 
   <section class="grid">
     <div class="card">
       <div class="card-head">
-        <h2>Attendance Log</h2>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h2>Attendance Log</h2>
+          <span class="pill gray" id="logCountPill">0</span>
+          <button class="btn" id="limitBtn" style="padding:4px 10px;font-size:12px" onclick="toggleLimit()">Show All</button>
+        </div>
         <input class="search" id="searchInput" type="search" placeholder="Filter by student name..." oninput="renderTable()">
       </div>
       <div class="tbl-wrap">
@@ -1132,21 +1160,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="stack">
       <div class="card">
-        <div class="card-head"><h2>Today's Roster</h2><span class="pill gray" id="rosterCount">0</span></div>
+        <div class="card-head"><h2>Today's Roster <span style="font-weight:400;font-size:12px;color:var(--muted)">(tap to filter)</span></h2><span class="pill gray" id="rosterCount">0</span></div>
         <div class="list" id="rosterList"><div class="empty">No enrolled students yet</div></div>
       </div>
 
       <div class="card">
-        <div class="card-head"><h2>Security &amp; Liveness Feed</h2><span class="pill gray">Live</span></div>
+        <div class="card-head"><h2>Security &amp; Liveness Feed</h2><span class="pill green" id="syncBadge">Live</span></div>
         <div class="list" id="secList"><div class="empty">No scan events yet</div></div>
       </div>
     </div>
   </section>
+  </main>
 </div>
 
-<div class="modal-bg" id="enrollModal" onclick="if(event.target===this)closeEnroll()">
+<div class="modal-bg" id="enrollModal" role="dialog" aria-modal="true" aria-labelledby="enrollTitle" onclick="if(event.target===this)closeEnroll()">
   <div class="modal">
-    <h3>Enroll New Student</h3>
+    <button type="button" class="modal-x" aria-label="Close modal" onclick="closeEnroll()">&times;</button>
+    <h3 id="enrollTitle">Enroll New Student</h3>
     <p>Upload a clear, well-lit front-facing photo. The face embedding is added immediately.</p>
     <form id="enrollForm">
       <div class="field">
@@ -1155,7 +1185,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="field">
         <label for="stPhoto">Face Photo (JPG / PNG)</label>
-        <input id="stPhoto" type="file" accept="image/jpeg,image/png" required>
+        <div class="drop" id="dropZone" onclick="document.getElementById('stPhoto').click()">
+          <div id="dropLabel" style="font-size:13px;color:var(--muted)">Click or drag &amp; drop student photo here</div>
+          <img id="previewImg" alt="Preview" style="display:none">
+        </div>
+        <input id="stPhoto" type="file" accept="image/jpeg,image/png" required style="display:none">
       </div>
       <div class="msg" id="enrollMsg"></div>
       <div class="modal-foot">
@@ -1169,6 +1203,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let cachedRows = [];
 let lastSeq = -1;
+let showAllRows = false;
+let isFetching = false;
+let lastSyncMs = Date.now();
 
 const ICONS = {
   idle: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>',
@@ -1181,43 +1218,72 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
-function fmtTime(iso) {
-  if (!iso) return '--';
+function fmtLocal(iso, fallbackTs) {
+  if (!iso) return esc(fallbackTs || '--');
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return esc(iso);
-  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) + ' · ' + d.toLocaleDateString([], {month:'short', day:'numeric'});
+  if (isNaN(d.getTime())) return esc(fallbackTs || iso);
+  const diffSec = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+  const rel = diffSec < 60 ? `${diffSec}s ago` : (diffSec < 3600 ? `${Math.floor(diffSec / 60)}m ago` : '');
+  const t = d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  const dt = d.toLocaleDateString([], {month:'short', day:'numeric'});
+  return rel ? `${t} · ${dt} (${rel})` : `${t} · ${dt}`;
+}
+
+function fmtShortTime(iso, fallbackTs) {
+  if (!iso) return esc(fallbackTs || '--');
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return esc(fallbackTs || iso);
+  return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 }
 
 function initials(name) {
   return (name || '?').trim().split(/\s+/).slice(0,2).map(w => w[0]?.toUpperCase() || '').join('') || '?';
 }
 
+function toggleLimit() {
+  showAllRows = !showAllRows;
+  document.getElementById('limitBtn').textContent = showAllRows ? 'Show 15' : 'Show All';
+  renderTable();
+}
+
+function filterByStudent(name) {
+  const inp = document.getElementById('searchInput');
+  inp.value = (inp.value.trim().toLowerCase() === name.toLowerCase()) ? '' : name;
+  renderTable();
+}
+
 function renderTable() {
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const filtered = q ? cachedRows.filter(r => String(r.name || '').toLowerCase().includes(q)) : cachedRows;
+  const shown = showAllRows ? filtered : filtered.slice(0, 15);
+  document.getElementById('logCountPill').textContent = q ? `${filtered.length} matching` : `${cachedRows.length} recent`;
   const tbody = document.getElementById('rowsBody');
-  if (!filtered.length) {
+  if (!shown.length) {
     tbody.innerHTML = '<tr><td colspan="4" class="empty">No matching attendance entries</td></tr>';
     return;
   }
-  tbody.innerHTML = filtered.map((r, i) => {
+  tbody.innerHTML = shown.map((r, i) => {
     const pct = Math.min(100, Math.max(0, Math.round((Number(r.confidence) || 0) * 100)));
     return `<tr class="${i === 0 ? 'row-new' : ''}">
       <td><strong>${esc(r.name)}</strong></td>
       <td><span class="pill green">Verified Live</span></td>
       <td><span class="mini-bar"><i style="width:${pct}%"></i></span>${pct}%</td>
-      <td style="color:var(--muted)">${fmtTime(r.marked_at)}</td>
+      <td style="color:var(--muted);white-space:nowrap">${fmtLocal(r.marked_at)}</td>
     </tr>`;
   }).join('');
 }
 
 async function refresh() {
+  if (isFetching) return;
+  isFetching = true;
   try {
     const res = await fetch('/stats', {cache: 'no-store'});
     if (!res.ok) return;
     const d = await res.json();
+    lastSyncMs = Date.now();
 
     document.getElementById('subMeta').textContent = `Storage: ${d.source} · ${d.gallery_count} photos indexed · Live sync`;
+    document.getElementById('syncBadge').textContent = 'Synced just now';
     document.getElementById('kPresent').textContent = d.present_today;
     const rate = d.enrolled_students ? Math.round((d.present_today / d.enrolled_students) * 100) : 0;
     document.getElementById('kPresentRate').textContent = `${rate}% of roster present`;
@@ -1225,7 +1291,7 @@ async function refresh() {
     document.getElementById('kPhotos').textContent = `${d.gallery_count} reference photos`;
     document.getElementById('kConf').textContent = `${Math.round((d.avg_confidence || 0) * 100)}%`;
     document.getElementById('kSpoofs').textContent = d.counters.spoof_blocked;
-    document.getElementById('kScans').textContent = `${d.counters.total_scans} total scans`;
+    document.getElementById('kScans').textContent = `${d.counters.total_scans} live scans since boot`;
 
     // Hero card
     const l = d.latest || {};
@@ -1246,7 +1312,7 @@ async function refresh() {
       document.getElementById('heroIcon').innerHTML = ICONS.match;
       document.getElementById('heroBadge').textContent = 'Liveness Verified · Present';
       document.getElementById('heroName').textContent = l.name;
-      document.getElementById('heroSub').textContent = '3D liveness check passed and attendance recorded';
+      document.getElementById('heroSub').textContent = '3D liveness confirmed · Attendance synced';
       document.getElementById('heroConf').textContent = confPct + '%';
       document.getElementById('heroFill').style.width = confPct + '%';
     } else if (l.name && l.name !== 'Waiting...') {
@@ -1265,18 +1331,21 @@ async function refresh() {
       document.getElementById('heroConf').textContent = '--';
       document.getElementById('heroFill').style.width = '0%';
     }
-    document.getElementById('heroTime').textContent = l.ts ? `Last scan at ${l.ts}` : 'Standby';
+    document.getElementById('heroTime').textContent = (l.iso || l.ts) ? `Last scan: ${fmtLocal(l.iso, l.ts)}` : 'Standby';
 
     cachedRows = d.rows || [];
     renderTable();
 
-    // Roster
+    // Roster (clickable to filter table)
+    const activeQ = document.getElementById('searchInput').value.trim().toLowerCase();
     document.getElementById('rosterCount').textContent = `${d.present_today}/${d.enrolled_students}`;
     const rosterEl = document.getElementById('rosterList');
     if (!d.roster || !d.roster.length) {
       rosterEl.innerHTML = '<div class="empty">No enrolled students yet. Click Enroll Student above.</div>';
     } else {
-      rosterEl.innerHTML = d.roster.map(s => `<div class="item">
+      rosterEl.innerHTML = d.roster.map(s => {
+        const isAct = activeQ && activeQ === String(s.name || '').toLowerCase();
+        return `<div class="item click ${isAct ? 'active' : ''}" onclick="filterByStudent('${esc(s.name).replace(/'/g, "\\'")}')">
         <div class="item-main">
           <div class="avatar">${esc(initials(s.name))}</div>
           <div style="min-width:0">
@@ -1285,21 +1354,22 @@ async function refresh() {
           </div>
         </div>
         <span class="pill ${s.present ? 'green' : 'gray'}">${s.present ? 'Present' : 'Waiting'}</span>
-      </div>`).join('');
+      </div>`;
+      }).join('');
     }
 
-    // Security Feed
+    // Security Feed (unified local time)
     const secEl = document.getElementById('secList');
     if (!d.security_events || !d.security_events.length) {
       secEl.innerHTML = '<div class="empty">No live verification events yet</div>';
     } else {
-      secEl.innerHTML = d.security_events.slice(0, 8).map(ev => {
+      secEl.innerHTML = d.security_events.slice(0, 10).map(ev => {
         const cls = ev.kind === 'match' ? 'green' : (ev.kind === 'spoof' ? 'red' : 'amber');
         const label = ev.kind === 'match' ? 'Live' : (ev.kind === 'spoof' ? 'Blocked' : 'Unknown');
         return `<div class="item">
           <div style="min-width:0">
             <div class="item-name">${esc(ev.name)}</div>
-            <div class="item-sub">${esc(ev.detail)} · ${esc(ev.ts)}</div>
+            <div class="item-sub">${esc(ev.detail)} · ${fmtShortTime(ev.iso, ev.ts)}</div>
           </div>
           <span class="pill ${cls}">${label}</span>
         </div>`;
@@ -1307,7 +1377,9 @@ async function refresh() {
     }
 
     lastSeq = l.seq ?? lastSeq;
-  } catch (e) {}
+  } catch (e) {} finally {
+    isFetching = false;
+  }
 }
 
 async function reloadGallery() {
@@ -1318,14 +1390,39 @@ async function reloadGallery() {
   icon.classList.remove('spin');
 }
 
+function showPreview(file) {
+  const img = document.getElementById('previewImg');
+  const lbl = document.getElementById('dropLabel');
+  if (!file) { img.style.display = 'none'; lbl.textContent = 'Click or drag & drop student photo here'; return; }
+  lbl.textContent = file.name;
+  img.src = URL.createObjectURL(file);
+  img.style.display = 'inline-block';
+}
+
 function openEnroll() {
   document.getElementById('enrollMsg').textContent = '';
   document.getElementById('enrollForm').reset();
+  showPreview(null);
   document.getElementById('enrollModal').classList.add('open');
+  setTimeout(() => document.getElementById('stName').focus(), 50);
 }
 function closeEnroll() {
   document.getElementById('enrollModal').classList.remove('open');
 }
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('enrollModal').classList.contains('open')) closeEnroll();
+});
+document.getElementById('stPhoto').addEventListener('change', (e) => showPreview(e.target.files[0]));
+const dz = document.getElementById('dropZone');
+dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', (e) => {
+  e.preventDefault(); dz.classList.remove('drag');
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+    document.getElementById('stPhoto').files = e.dataTransfer.files;
+    showPreview(e.dataTransfer.files[0]);
+  }
+});
 
 document.getElementById('enrollForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1357,7 +1454,7 @@ document.getElementById('enrollForm').addEventListener('submit', async (e) => {
 });
 
 refresh();
-setInterval(refresh, 2000);
+setInterval(refresh, 2500);
 </script>
 </body>
 </html>
