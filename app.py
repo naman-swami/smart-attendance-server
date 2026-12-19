@@ -54,7 +54,7 @@ SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "student-photos")
 MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "0.47"))
 MULTI_PHOTO_FLOOR = float(os.environ.get("MULTI_PHOTO_FLOOR", "0.40"))
 CENTROID_FLOOR = float(os.environ.get("CENTROID_FLOOR", "0.42"))
-LIVENESS_THRESHOLD = float(os.environ.get("LIVENESS_THRESHOLD", "0.70"))
+LIVENESS_THRESHOLD = float(os.environ.get("LIVENESS_THRESHOLD", "0.46"))
 LOG_COOLDOWN = float(os.environ.get("LOG_COOLDOWN", "30"))
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -698,16 +698,16 @@ class AttendanceEngine:
         qm = self._face_quality_metrics(img, face, aligned)
         live_prob, live_v2, live_v1, fas_cls = self._check_neural_liveness(img, box)
         spoof_reason = ""
-        if qm["glare"] > 0.20:
+        if qm["glare"] > 0.22:
             spoof_reason = "Screen reflection/glare detected"
-        elif live_prob < LIVENESS_THRESHOLD or live_v2 < 0.62:
+        elif live_prob < LIVENESS_THRESHOLD:
             spoof_reason = "Printed photo detected (AI liveness)" if fas_cls == 0 else "Photo or screen spoof detected (AI liveness)"
 
         if spoof_reason:
             with self._lock:
                 self.stats_counters["spoof_blocked"] += 1
             self._update_latest("Spoof Blocked", False, False, True, spoof_reason, 0.0, ts_str)
-            self._record_security_event("spoof", "Spoof Blocked", f"{spoof_reason} (live={int(live_prob*100)}%)")
+            self._record_security_event("spoof", "Spoof Blocked", f"{spoof_reason} (live={int(live_prob*100)}% v2={int(live_v2*100)}% v1={int(live_v1*100)}%)")
             return {
                 "detected": True,
                 "matched": False,
@@ -820,16 +820,13 @@ class AttendanceEngine:
         severe_spoof = False
         if qm["lap"] < 24.0:
             spoof_suspect = "Blurry photo or screen detected"
-        elif live_prob < 0.45:
-            spoof_suspect = "Printed photo detected (AI)" if fas_cls == 0 else "Photo or screen spoof (AI)"
-            severe_spoof = True
-        elif live_prob < LIVENESS_THRESHOLD or live_v2 < 0.62:
+        elif live_prob < LIVENESS_THRESHOLD:
             spoof_suspect = "Printed photo detected (AI)" if fas_cls == 0 else "Photo or screen spoof (AI)"
         elif not flash_on:
-            if qm["glare"] > 0.28:
+            if qm["glare"] > 0.30:
                 spoof_suspect = "Screen reflection/glare detected"
                 severe_spoof = True
-            elif qm["glare"] > 0.20:
+            elif qm["glare"] > 0.22:
                 spoof_suspect = "Screen reflection/glare detected"
             elif qm["chroma_std"] < 1.8:
                 spoof_suspect = "Flat monochrome print/screen detected"
@@ -845,7 +842,7 @@ class AttendanceEngine:
             if prev is not None and (now - prev["ts"]) <= 4.0:
                 flash_jump = qm["luma"] - prev["luma"]
                 glare_jump = qm["glare"] - prev["glare"]
-                if glare_jump > 0.16 or qm["glare"] > 0.26:
+                if glare_jump > 0.16 or qm["glare"] > 0.28:
                     spoof_suspect = "Flat glass screen glare under flash"
                     severe_spoof = True
                 elif flash_jump < 5.5:
@@ -854,12 +851,12 @@ class AttendanceEngine:
         confirmed_spoof = False
         if spoof_suspect:
             with self._lock:
-                if (now - cstate["spoof_ts"]) <= 3.0:
+                if (now - cstate["spoof_ts"]) <= 3.5:
                     cstate["spoof_streak"] += 1
                 else:
                     cstate["spoof_streak"] = 1
                 cstate["spoof_ts"] = now
-                confirmed_spoof = severe_spoof or (cstate["spoof_streak"] >= 2)
+                confirmed_spoof = severe_spoof or (cstate["spoof_streak"] >= 3)
         else:
             with self._lock:
                 cstate["spoof_streak"] = 0
@@ -871,7 +868,7 @@ class AttendanceEngine:
                 self.stats_counters["total_scans"] += 1
                 self.stats_counters["spoof_blocked"] += 1
             self._update_latest("Spoof Blocked", False, False, True, spoof_suspect, 0.0, ts_str)
-            self._record_security_event("spoof", "Spoof Blocked", spoof_suspect)
+            self._record_security_event("spoof", "Spoof Blocked", f"{spoof_suspect} (live={int(live_prob*100)}% v2={int(live_v2*100)}% v1={int(live_v1*100)}%)")
             return {
                 "detected": True,
                 "matched": False,
