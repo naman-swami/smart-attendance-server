@@ -40,9 +40,13 @@ if not os.path.exists(MODELS_DIR) and os.path.exists(os.path.join(BASE_DIR, ".."
 
 YUNET_PATH = os.path.join(MODELS_DIR, "face_detection_yunet_2023mar.onnx")
 SFACE_PATH = os.path.join(MODELS_DIR, "face_recognition_sface_2021dec.onnx")
+FAS_V2_PATH = os.path.join(MODELS_DIR, "MiniFASNetV2.onnx")
+FAS_V1SE_PATH = os.path.join(MODELS_DIR, "MiniFASNetV1SE.onnx")
 
 YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 SFACE_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+FAS_V2_URL = "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx"
+FAS_V1SE_URL = "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV1SE.onnx"
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
@@ -50,6 +54,7 @@ SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "student-photos")
 MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "0.47"))
 MULTI_PHOTO_FLOOR = float(os.environ.get("MULTI_PHOTO_FLOOR", "0.40"))
 CENTROID_FLOOR = float(os.environ.get("CENTROID_FLOOR", "0.42"))
+LIVENESS_THRESHOLD = float(os.environ.get("LIVENESS_THRESHOLD", "0.70"))
 LOG_COOLDOWN = float(os.environ.get("LOG_COOLDOWN", "30"))
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -62,7 +67,12 @@ app = FastAPI(title="Smart Attendance Cloud Server v3.2")
 
 def ensure_models() -> None:
     os.makedirs(MODELS_DIR, exist_ok=True)
-    for url, dst in ((YUNET_URL, YUNET_PATH), (SFACE_URL, SFACE_PATH)):
+    for url, dst in (
+        (YUNET_URL, YUNET_PATH),
+        (SFACE_URL, SFACE_PATH),
+        (FAS_V2_URL, FAS_V2_PATH),
+        (FAS_V1SE_URL, FAS_V1SE_PATH),
+    ):
         if os.path.exists(dst) and os.path.getsize(dst) > 1024:
             continue
         tmp = dst + ".part"
@@ -136,6 +146,8 @@ class AttendanceEngine:
         self._http = requests.Session()
         self.detector = cv2.FaceDetectorYN.create(YUNET_PATH, "", (320, 240), 0.62, 0.3, 5000)
         self.recognizer = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
+        self.fas_v2 = cv2.dnn.readNetFromONNX(FAS_V2_PATH)
+        self.fas_v1se = cv2.dnn.readNetFromONNX(FAS_V1SE_PATH)
         self.gallery: list[dict[str, Any]] = []
         self.prototypes: dict[str, np.ndarray] = {}
         self.thumbnails: dict[str, bytes] = {}
@@ -621,6 +633,41 @@ class AttendanceEngine:
             }
 
     @staticmethod
+    def _crop_fas(img_bgr: np.ndarray, box: list[int], scale: float) -> np.ndarray:
+        h, w = img_bgr.shape[:2]
+        x, y, bw, bh = box
+        sc = min((h - 1) / max(1, bh), (w - 1) / max(1, bw), scale)
+        nw, nh = bw * sc, bh * sc
+        cx, cy = x + bw * 0.5, y + bh * 0.5
+        x1, y1 = max(0, int(cx - nw * 0.5)), max(0, int(cy - nh * 0.5))
+        x2, y2 = min(w - 1, int(cx + nw * 0.5)), min(h - 1, int(cy + nh * 0.5))
+        crop = img_bgr[y1 : y2 + 1, x1 : x2 + 1]
+        if crop.size == 0:
+            crop = img_bgr
+        blob = cv2.resize(crop, (80, 80)).astype(np.float32)
+        return np.expand_dims(np.transpose(blob, (2, 0, 1)), axis=0)
+
+    def _check_neural_liveness(self, img_bgr: np.ndarray, box: list[int]) -> tuple[float, float, float, int]:
+        """Run Silent-Face MiniFASNetV2 (2.7x) + MiniFASNetV1SE (4.0x) neural anti-spoofing."""
+        b2 = self._crop_fas(img_bgr, box, 2.7)
+        b1 = self._crop_fas(img_bgr, box, 4.0)
+        with self._lock:
+            self.fas_v2.setInput(b2)
+            l2 = self.fas_v2.forward()
+            self.fas_v1se.setInput(b1)
+            l1 = self.fas_v1se.forward()
+
+        def _sm(logits: np.ndarray) -> np.ndarray:
+            e = np.exp(logits - np.max(logits))
+            return (e / np.sum(e))[0]
+
+        p2 = _sm(l2)
+        p1 = _sm(l1)
+        p_avg = 0.5 * (p2 + p1)
+        pred_cls = int(np.argmax(p_avg))
+        return float(p_avg[1]), float(p2[1]), float(p1[1]), pred_cls
+
+    @staticmethod
     def _norm_crop_diff(g1: np.ndarray, g2: np.ndarray) -> float:
         g1z = g1 - float(np.mean(g1))
         g2z = g2 - float(np.mean(g2))
@@ -649,18 +696,26 @@ class AttendanceEngine:
             feat = self.recognizer.feature(aligned)
 
         qm = self._face_quality_metrics(img, face, aligned)
+        live_prob, live_v2, live_v1, fas_cls = self._check_neural_liveness(img, box)
+        spoof_reason = ""
         if qm["glare"] > 0.20:
+            spoof_reason = "Screen reflection/glare detected"
+        elif live_prob < LIVENESS_THRESHOLD or live_v2 < 0.62:
+            spoof_reason = "Printed photo detected (AI liveness)" if fas_cls == 0 else "Photo or screen spoof detected (AI liveness)"
+
+        if spoof_reason:
             with self._lock:
                 self.stats_counters["spoof_blocked"] += 1
-            self._update_latest("Spoof: Screen Glare", False, False, True, "Screen reflection/glare detected", 0.0, ts_str)
-            self._record_security_event("spoof", "Spoof Blocked", "Screen reflection/glare detected")
+            self._update_latest("Spoof Blocked", False, False, True, spoof_reason, 0.0, ts_str)
+            self._record_security_event("spoof", "Spoof Blocked", f"{spoof_reason} (live={int(live_prob*100)}%)")
             return {
                 "detected": True,
                 "matched": False,
                 "liveness": False,
+                "liveness_score": round(live_prob, 3),
                 "spoof": True,
-                "spoof_reason": "Screen reflection/glare detected",
-                "name": "Spoof: Screen Glare",
+                "spoof_reason": spoof_reason,
+                "name": "Spoof Blocked",
                 "confidence": 0.0,
                 "logged": False,
                 "box": box,
@@ -686,6 +741,7 @@ class AttendanceEngine:
             "detected": True,
             "matched": matched,
             "liveness": True,
+            "liveness_score": round(live_prob, 3),
             "spoof": False,
             "spoof_reason": "",
             "name": best_name,
@@ -759,10 +815,16 @@ class AttendanceEngine:
                 "ts": ts_str,
             }
 
+        live_prob, live_v2, live_v1, fas_cls = self._check_neural_liveness(img, box)
         spoof_suspect = ""
         severe_spoof = False
         if qm["lap"] < 24.0:
             spoof_suspect = "Blurry photo or screen detected"
+        elif live_prob < 0.45:
+            spoof_suspect = "Printed photo detected (AI)" if fas_cls == 0 else "Photo or screen spoof (AI)"
+            severe_spoof = True
+        elif live_prob < LIVENESS_THRESHOLD or live_v2 < 0.62:
+            spoof_suspect = "Printed photo detected (AI)" if fas_cls == 0 else "Photo or screen spoof (AI)"
         elif not flash_on:
             if qm["glare"] > 0.28:
                 spoof_suspect = "Screen reflection/glare detected"
@@ -867,7 +929,7 @@ class AttendanceEngine:
             self._record_security_event(
                 "match",
                 best_name,
-                "Attendance marked" if logged else "Live identity confirmed",
+                f"Attendance marked ({int(live_prob*100)}% live)" if logged else f"Live identity confirmed ({int(live_prob*100)}% live)",
                 best_score,
             )
         else:
@@ -882,6 +944,7 @@ class AttendanceEngine:
             "detected": True,
             "matched": matched,
             "liveness": True,
+            "liveness_score": round(live_prob, 3),
             "spoof": False,
             "spoof_reason": "",
             "name": best_name,
@@ -921,14 +984,18 @@ class AttendanceEngine:
                 feat = self.recognizer.feature(aligned)
             gray_crop = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)[16:96, 16:96].astype(np.float32)
             qm = self._face_quality_metrics(im, face, aligned)
+            d_box = [int(v) for v in face[:4]]
+            lp, lv2, _, _ = self._check_neural_liveness(im, d_box)
             detections.append({
                 "found": True,
                 "idx": idx,
                 "face": face,
-                "box": [int(v) for v in face[:4]],
+                "box": d_box,
                 "gray": gray_crop,
                 "feat": feat,
                 "pose": self._pose_signature(face),
+                "live_prob": lp,
+                "live_v2": lv2,
                 **qm,
             })
 
@@ -948,6 +1015,7 @@ class AttendanceEngine:
         pose_delta = float(np.max(np.ptp(pose_arr, axis=0)))
         min_lap = min(d["lap"] for d in ambient)
         max_glare = max(d["glare"] for d in ambient)
+        avg_live = float(np.mean([d["live_prob"] for d in ambient]))
 
         spoof_reason = ""
         if self_sim < 0.40:
@@ -956,6 +1024,8 @@ class AttendanceEngine:
             spoof_reason = "Screen reflection/glare detected"
         elif min_lap < 24.0:
             spoof_reason = "Blurry photo or screen detected"
+        elif avg_live < LIVENESS_THRESHOLD:
+            spoof_reason = "Printed photo or screen spoof (AI liveness)"
         elif aligned_diff < 1.9 and pose_delta < 0.010:
             spoof_reason = "Static photo detected (no natural motion)"
 
@@ -2137,18 +2207,19 @@ async function sendTestBlob(blob) {
     const r = await fetch('/recognize?probe=1', {method: 'POST', body: fd});
     const j = await r.json();
     const ms = Math.round(performance.now() - t0);
+    const lv = (j.liveness_score !== undefined) ? ` · ${Math.round(j.liveness_score * 100)}% live` : '';
     if (!j.detected) {
       msg.style.color = 'var(--amber)';
       msg.textContent = `No face detected (${ms}ms).`;
     } else if (j.spoof) {
       msg.style.color = 'var(--red)';
-      msg.textContent = `Blocked: ${j.spoof_reason} (${ms}ms)`;
+      msg.textContent = `Blocked: ${j.spoof_reason}${lv} (${ms}ms)`;
     } else if (j.matched) {
       msg.style.color = 'var(--green)';
-      msg.textContent = `Matched ${j.name} (${Math.round(j.confidence * 100)}% confidence, ${ms}ms)`;
+      msg.textContent = `Matched ${j.name} (${Math.round(j.confidence * 100)}% ID${lv}, ${ms}ms)`;
     } else {
       msg.style.color = 'var(--amber)';
-      msg.textContent = `${j.name} (${Math.round((j.confidence || 0) * 100)}% best score, ${ms}ms)`;
+      msg.textContent = `${j.name} (${Math.round((j.confidence || 0) * 100)}% ID${lv}, ${ms}ms)`;
     }
   } catch (e) {
     msg.style.color = 'var(--red)';
