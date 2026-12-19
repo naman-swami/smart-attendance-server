@@ -1,6 +1,6 @@
-fastapi
-uvicorn[standard]
-python-multipart
-opencv-python-headless
-numpy
-requests
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9,<1
+opencv-python-headless>=4.9,<6
+numpy>=1.26,<3
+requests>=2.31,<3
