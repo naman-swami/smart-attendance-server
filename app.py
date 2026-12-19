@@ -31,6 +31,7 @@ import numpy as np
 import requests
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -62,7 +63,13 @@ MAX_IMAGE_DIM = 1920
 
 LOCAL_PIC_DIR = os.path.join(BASE_DIR, "..", "pic")
 
-app = FastAPI(title="Smart Attendance Cloud Server v3.2")
+app = FastAPI(title="Smart Attendance Cloud Server v3.3")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def ensure_models() -> None:
@@ -893,6 +900,24 @@ class AttendanceEngine:
                 "spoof": False,
                 "spoof_reason": "",
                 "name": "Checking Liveness...",
+                "confidence": 0.0,
+                "logged": False,
+                "box": box,
+                "img_w": w,
+                "img_h": h,
+                "ts": ts_str,
+            }
+
+        rx, ry, lx, ly = [float(v) for v in face[4:8]]
+        eye_dist = float(np.hypot(lx - rx, ly - ry))
+        if eye_dist < box[2] * 0.22:
+            return {
+                "detected": True,
+                "matched": False,
+                "liveness": True,
+                "spoof": False,
+                "spoof_reason": "",
+                "name": "Look at Camera",
                 "confidence": 0.0,
                 "logged": False,
                 "box": box,
